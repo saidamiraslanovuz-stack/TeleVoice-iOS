@@ -28,6 +28,26 @@ jobs:
           p = pathlib.Path('versions.json')
           v = json.loads(p.read_text())
           v.update(xcode='26.6', deploy_xcode='26.6')
+          import platform, re, subprocess
+          if platform.machine() == 'x86_64':
+              version, pinned = v['bazel'].split(':')
+              assert version == '9.2.0'
+              name = f'bazel-{version}-darwin-x86_64'
+              url = f'https://releases.bazel.build/{version}/release/{name}'
+              def fetch(suffix, dest):
+                  subprocess.run(['curl','-fsSL','--retry','3',url+suffix,'-o',str(dest)],check=True)
+              target = pathlib.Path('build-input') / name
+              target.parent.mkdir(exist_ok=True)
+              checksum = target.with_suffix('.sha256.txt')
+              fetch('.sha256',checksum)
+              digest = checksum.read_text().split()[0]
+              assert re.fullmatch('[0-9a-f]{64}',digest)
+              print('Intel Bazel matches original pin:', pinned == digest)
+              fetch('',target)
+              import hashlib
+              assert hashlib.sha256(target.read_bytes()).hexdigest() == digest
+              target.chmod(0o755)
+              v['bazel'] = version + ':' + digest
           p.write_text(json.dumps(v))
           PY
           XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
@@ -103,7 +123,23 @@ jobs:
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || { echo "Device compilation failed"; grep -E '^(ERROR:|Error in fail:|Building for device)' "$RUNNER_TEMP/device.log" | cut -c 1-220 | head -12; exit 1; }
+            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || {
+            python3 - "$RUNNER_TEMP/device.log" <<'PY'
+          import json,re,sys
+          cfg=json.load(open('build-system/appstore-configuration.json'))
+          count=0
+          for line in open(sys.argv[1],errors='replace'):
+              if not re.search(r'error:|exception:|failed to|does not match|no space left|error in fail|bad cpu|not found|fatal:|provisioning_profile',line,re.I): continue
+              for k in ('api_id','api_hash'):
+                  line=line.replace(str(cfg[k]),'[hidden]')
+              if re.search('token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
+              print('Build diagnostic:',re.sub(r'[A-Za-z0-9_+=/-]{32,}','[...]',line.strip())[:300])
+              count+=1
+              if count>=15: break
+          print('Filtered build errors:',count)
+          PY
+            exit 1
+          }
 
           ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
           test -s "$ipa"
