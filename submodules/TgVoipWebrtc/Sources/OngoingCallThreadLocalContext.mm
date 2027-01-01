@@ -108,6 +108,57 @@
 
 @end
 
+#include <atomic>
+#include <cmath>
+
+namespace televoice {
+// Single capture thread. The scratch buffer is only used during synchronous fan-out.
+class Input {
+    static constexpr int N = 4096;
+    int16_t ring[N]{}, out[1920]{};
+    int head = 0, rate = 0, mode = 0;
+    double phase = 0;
+    double sample(double delay) const {
+        double pos = head + N - delay;
+        int i = int(pos);
+        return ring[i % N] + (pos - i) * (ring[(i + 1) % N] - ring[i % N]);
+    }
+public:
+    const void *process(const void *input, size_t frames, size_t bytes,
+                        size_t channels, uint32_t hz, int effect) {
+        if (!input || channels != 1 || bytes != 2 || hz < 8000 || hz > 48000 || frames > 1920 || effect < 1 || effect > 5) {
+            mode = 0;
+            return input;
+        }
+        if (rate != int(hz) || effect != mode) {
+            for (auto &s : ring) s = 0;
+            phase = 0; head = 0; rate = int(hz); mode = effect;
+        }
+        constexpr double ratio[] = {1, 1.35, .78, 1, 1.65, .65};
+        constexpr double tau = 6.283185307179586;
+        const double span = hz * .040;
+        const auto *src = static_cast<const int16_t *>(input);
+        for (size_t i = 0; i < frames; i++) {
+            ring[head] = src[i];
+            double y;
+            if (effect == 3) {
+                y = src[i] * std::sin(tau * phase);
+                phase += 85.0 / hz;
+            } else {
+                double other = phase < .5 ? phase + .5 : phase - .5;
+                double w = .5 - .5 * std::cos(tau * phase);
+                y = w * sample(1 + span * phase) + (1 - w) * sample(1 + span * other);
+                phase += (1 - ratio[effect]) / span;
+            }
+            phase -= std::floor(phase);
+            out[i] = int16_t(.92 * y);
+            head = (head + 1) % N;
+        }
+        return out;
+    }
+};
+} // namespace televoice
+
 namespace tgcalls {
 
 class WrappedChildAudioDeviceModuleControl {
@@ -139,7 +190,7 @@ public:
     
 public:
     virtual webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> audioDeviceModule() = 0;
-    virtual webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> makeChildAudioDeviceModule(bool isActive) = 0;
+    virtual webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> makeChildAudioDeviceModule(bool isActive, bool privateCall = false) = 0;
     // Starts the real device, retrying a bounded number of times on failure. Idempotent once running.
     virtual void start() = 0;
     // Stops the real device for good; later start() calls are ignored.
@@ -150,11 +201,24 @@ public:
 
 class WrappedAudioDeviceModuleIOS : public tgcalls::DefaultWrappedAudioDeviceModule, public webrtc::AudioTransport {
 public:
+private:
+    televoice::Input tvInput;
+    std::atomic<webrtc::AudioTransport *> tvPrivate{nullptr};
+    std::shared_ptr<std::atomic<int>> tvMode = std::make_shared<std::atomic<int>>(0);
+    id tvObserver = nil;
+public:
     WrappedAudioDeviceModuleIOS(webrtc::scoped_refptr<webrtc::AudioDeviceModule> impl) :
     tgcalls::DefaultWrappedAudioDeviceModule(impl) {
+        auto state = tvMode;
+        tvObserver = [[NSNotificationCenter defaultCenter] addObserverForName:@"TeleVoice.PrivateCall.Mode" object:nil queue:nil usingBlock:^(NSNotification *note) {
+            NSNumber *value = note.userInfo[@"mode"];
+            int mode = value.intValue;
+            state->store(mode >= 0 && mode <= 5 ? mode : 0);
+        }];
     }
 
     virtual ~WrappedAudioDeviceModuleIOS() {
+        if (tvObserver) [[NSNotificationCenter defaultCenter] removeObserver:tvObserver];
         ActualStop();
     }
 
@@ -162,7 +226,14 @@ public:
         return 0;
     }
     
-    void UpdateAudioCallback(webrtc::AudioTransport *previousAudioCallback, webrtc::AudioTransport *audioCallback, bool isActive) {
+    void UpdateAudioCallback(webrtc::AudioTransport *previousAudioCallback, webrtc::AudioTransport *audioCallback, bool isActive, bool privateCall) {
+        if (privateCall) {
+            if (audioCallback) tvPrivate.store(audioCallback);
+            else {
+                auto expected = previousAudioCallback;
+                if (tvPrivate.compare_exchange_strong(expected, nullptr)) tvMode->store(0);
+            }
+        }
         _mixer.updateTransport(previousAudioCallback, audioCallback, isActive);
     }
 
@@ -477,9 +548,11 @@ public:
         bool keyPressed,
         uint32_t& newMicLevel
     ) override {
+        auto *personal = tvPrivate.load();
+        const void *processed = tvInput.process(audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec, personal ? tvMode->load() : 0);
         _mixer.forEachTransport([&](webrtc::AudioTransport *transport) {
             transport->RecordedDataIsAvailable(
-                audioSamples,
+                transport == personal ? processed : audioSamples,
                 nSamples,
                 nBytesPerSample,
                 nChannels,
@@ -507,9 +580,11 @@ public:
         uint32_t& newMicLevel,
         std::optional<int64_t> estimatedCaptureTimeNS
     ) override {
+        auto *personal = tvPrivate.load();
+        const void *processed = tvInput.process(audioSamples, nSamples, nBytesPerSample, nChannels, samplesPerSec, personal ? tvMode->load() : 0);
         _mixer.forEachTransport([&](webrtc::AudioTransport *transport) {
             transport->RecordedDataIsAvailable(
-                audioSamples,
+                transport == personal ? processed : audioSamples,
                 nSamples,
                 nBytesPerSample,
                 nChannels,
@@ -670,16 +745,17 @@ private:
 
 class WrappedChildAudioDeviceModule : public tgcalls::DefaultWrappedAudioDeviceModule {
 public:
-    WrappedChildAudioDeviceModule(webrtc::scoped_refptr<WrappedAudioDeviceModuleIOS> impl, bool isActive) :
+    WrappedChildAudioDeviceModule(webrtc::scoped_refptr<WrappedAudioDeviceModuleIOS> impl, bool isActive, bool privateCall) :
     tgcalls::DefaultWrappedAudioDeviceModule(impl),
     _isActive(isActive) {
+        tvPersonal = privateCall;
     }
     
     virtual ~WrappedChildAudioDeviceModule() {
         if (_audioCallback) {
             auto previousAudioCallback = _audioCallback;
             _audioCallback = nullptr;
-            ((WrappedAudioDeviceModuleIOS *)WrappedInstance().get())->UpdateAudioCallback(previousAudioCallback, nullptr, false);
+            ((WrappedAudioDeviceModuleIOS *)WrappedInstance().get())->UpdateAudioCallback(previousAudioCallback, nullptr, false, tvPersonal);
         }
     }
     
@@ -688,7 +764,7 @@ public:
         _audioCallback = audioCallback;
 
         // Registered whether active or not: an inactive child joins the mix when setIsActive(true) arrives.
-        ((WrappedAudioDeviceModuleIOS *)WrappedInstance().get())->UpdateAudioCallback(previousAudioCallback, audioCallback, _isActive);
+        ((WrappedAudioDeviceModuleIOS *)WrappedInstance().get())->UpdateAudioCallback(previousAudioCallback, audioCallback, _isActive, tvPersonal);
 
         return 0;
     }
@@ -705,6 +781,7 @@ public:
     }
     
 private:
+    bool tvPersonal = false;
     webrtc::AudioTransport *_audioCallback = nullptr;
     bool _isActive = false;
 };
@@ -744,8 +821,8 @@ public:
         return _audioDeviceModule;
     }
     
-    webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> makeChildAudioDeviceModule(bool isActive) override {
-        return webrtc::make_ref_counted<WrappedChildAudioDeviceModule>(_audioDeviceModule, isActive);
+    webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> makeChildAudioDeviceModule(bool isActive, bool privateCall = false) override {
+        return webrtc::make_ref_counted<WrappedChildAudioDeviceModule>(_audioDeviceModule, isActive, privateCall);
     }
     
     virtual void start() override {
@@ -2081,7 +2158,7 @@ static void (*InternalVoipLoggingFunction)(NSString *) = NULL;
             },
             .createWrappedAudioDeviceModule = [audioDeviceModule](webrtc::TaskQueueFactory *taskQueueFactory) -> webrtc::scoped_refptr<tgcalls::WrappedAudioDeviceModule> {
                 if (audioDeviceModule) {
-                    auto result = audioDeviceModule->getSyncAssumingSameThread()->makeChildAudioDeviceModule(true);
+                    auto result = audioDeviceModule->getSyncAssumingSameThread()->makeChildAudioDeviceModule(true, true);
                     return result;
                 } else {
                     return nullptr;
