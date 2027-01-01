@@ -98,6 +98,61 @@ func callAudioRouteContextMenuItems(strings: PresentationStrings, availableOutpu
 }
 
 public final class CallController: ViewController {
+    private let tvNames = ["Обычный", "Высокий", "Низкий", "Робот", "Мультяшный", "Бас"]
+    private let tvButton = UIButton(type: .system)
+    private var tvMode = 0
+    private var tvActive = false
+    private var tvVisible = false
+
+    private func tvSelect(_ mode: Int) {
+        guard tvNames.indices.contains(mode), mode == 0 || (tvActive && tvVisible) else { return }
+        tvMode = mode
+        NotificationCenter.default.post(name: Notification.Name("TeleVoice.PrivateCall.Mode"), object: nil, userInfo: ["mode": mode])
+        tvRefresh()
+    }
+
+    private func tvRefresh() {
+        tvButton.isHidden = !tvVisible || !tvActive
+        tvButton.setTitle("Голос · " + tvNames[tvMode], for: .normal)
+        tvButton.accessibilityLabel = "Эффект микрофона"
+        tvButton.accessibilityValue = tvNames[tvMode]
+        tvButton.backgroundColor = tvMode == 0 ? UIColor.black.withAlphaComponent(0.65) : UIColor(red: 0.02, green: 0.33, blue: 0.68, alpha: 0.96)
+        if #available(iOS 14.0, *) {
+            let items = tvNames.enumerated().map { index, name in
+                UIAction(title: name, state: self.tvMode == index ? .on : .off) { [weak self] _ in
+                    self?.tvSelect(index)
+                }
+            }
+            tvButton.menu = UIMenu(title: "Голос в звонке", children: items)
+            tvButton.showsMenuAsPrimaryAction = true
+        }
+        if !tvButton.isHidden { tvButton.superview?.bringSubviewToFront(tvButton) }
+    }
+
+    @objc private func tvCycle() {
+        tvSelect((tvMode + 1) % tvNames.count)
+    }
+
+    private func tvInstall() {
+        let host: UIView = self.displayNode.view
+        guard tvButton.superview == nil else { return }
+        tvButton.setTitleColor(.white, for: .normal)
+        tvButton.titleLabel?.font = UIFont.systemFont(ofSize: 14, weight: .semibold)
+        tvButton.layer.cornerRadius = 22
+        tvButton.translatesAutoresizingMaskIntoConstraints = false
+        if #available(iOS 14.0, *) {} else {
+            tvButton.addTarget(self, action: #selector(tvCycle), for: .touchUpInside)
+        }
+        host.addSubview(tvButton)
+        NSLayoutConstraint.activate([
+            tvButton.centerXAnchor.constraint(equalTo: host.centerXAnchor),
+            tvButton.topAnchor.constraint(equalTo: host.safeAreaLayoutGuide.topAnchor, constant: 56),
+            tvButton.heightAnchor.constraint(equalToConstant: 44),
+            tvButton.widthAnchor.constraint(greaterThanOrEqualToConstant: 186)
+        ])
+        tvRefresh()
+    }
+
     private var controllerNode: CallControllerNodeProtocol {
         return self.displayNode as! CallControllerNodeProtocol
     }
@@ -201,6 +256,9 @@ public final class CallController: ViewController {
     }
     
     deinit {
+        if tvMode != 0 {
+            NotificationCenter.default.post(name: Notification.Name("TeleVoice.PrivateCall.Mode"), object: nil, userInfo: ["mode": 0])
+        }
         self.peerDisposable?.dispose()
         self.disposable?.dispose()
         self.callMutedDisposable?.dispose()
@@ -209,6 +267,16 @@ public final class CallController: ViewController {
     }
     
     private func callStateUpdated(_ callState: PresentationCallState) {
+        switch callState.state {
+        case .active:
+            tvActive = true
+        case .terminating, .terminated:
+            tvActive = false
+            if tvMode != 0 { tvSelect(0) }
+        default:
+            tvActive = false
+        }
+        if tvButton.isHidden != (!tvActive || !tvVisible) { tvRefresh() }
         if self.isNodeLoaded {
             self.controllerNode.updateCallState(callState)
         }
@@ -414,6 +482,9 @@ public final class CallController: ViewController {
     
     override public func viewDidAppear(_ animated: Bool) {
         super.viewDidAppear(animated)
+        tvVisible = true
+        tvInstall()
+        tvRefresh()
         
         self.isDismissed = false
         
@@ -432,6 +503,8 @@ public final class CallController: ViewController {
     
     override public func viewDidDisappear(_ animated: Bool) {
         super.viewDidDisappear(animated)
+        tvVisible = false
+        tvRefresh()
         
         self.idleTimerExtensionDisposable.set(nil)
         
