@@ -76,5 +76,5 @@ jobs:
           unzip -q "$ipa" -d "$RUNNER_TEMP/check"
           app=$(find "$RUNNER_TEMP/check/Payload" -name '*.app' -maxdepth 1 -print -quit)
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
-          xcrun vtool -show-build "$app/$exe" | grep -E 'platform +IOS
-          lipo -verify_arch arm64 "$app/$exe"
+          xcrun vtool -show-build "$app/$exe" | grep -E 'platform +IOS[[:space:]]*$'
+          lipo "$app/$exe" -verify_arch arm64
