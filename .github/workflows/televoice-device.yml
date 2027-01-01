@@ -78,6 +78,16 @@ jobs:
           # Package for subsequent on-device signing.
           rules=build-system/bazel-rules/rules_apple/apple/internal/rule_support.bzl
           sed -i '' -e 's/requires_signing_for_device = True,/requires_signing_for_device = False,/' -e 's/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.none,/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.skip_signing,/' "$rules"
+          # This checkout only: leave embedded.mobileprovision for the final signer.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build-system/bazel-rules/rules_apple/apple/internal/partials/provisioning_profile.bzl')
+          src=p.read_text()
+          start=src.index('    if not profile_artifact:')
+          end=src.index('    # Create intermediate file',start)
+          assert 'Building for device, but no provisioning_profile' in src[start:end]
+          p.write_text(src[:start]+'    if not profile_artifact:\n        return struct(bundle_files = [])\n\n'+src[end:])
+          PY
           printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --//Telegram:disableExtensions\nbuild --features=disable_legacy_signing\nbuild --jobs=3\n' >> .bazelrc
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
@@ -85,13 +95,13 @@ jobs:
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || { echo "Device compilation failed"; exit 1; }
+            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || { echo "Device compilation failed"; grep -E '^(ERROR:|Error in fail:|Building for device)' "$RUNNER_TEMP/device.log" | cut -c 1-220 | head -12; exit 1; }
 
           ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
           test -s "$ipa"
           unzip -tq "$ipa"
           unzip -q "$ipa" -d "$RUNNER_TEMP/check"
-          app=$(find "$RUNNER_TEMP/check/Payload" -maxdepth 1 -name '*.app' -print -quit)
+          app=$(find "$RUNNER_TEMP/check/Payload" -name '*.app' -print -quit)
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
           xcrun vtool -show-build "$app/$exe" | grep -E 'platform +IOS[[:space:]]*$'
           lipo "$app/$exe" -verify_arch arm64
