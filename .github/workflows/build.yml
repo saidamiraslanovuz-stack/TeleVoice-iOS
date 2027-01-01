@@ -62,7 +62,8 @@ jobs:
           echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
           echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
 
-          python3 build-system/Make/ImportCertificates.py --path build-system/fake-codesigning/certs
+          # Test only. Do not sign, install or distribute this build.
+          printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --features=apple.skip_signing\n' >> .bazelrc
           python3 -u build-system/Make/Make.py \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
             build \
@@ -71,7 +72,7 @@ jobs:
             --configuration=release_arm64 \
             --buildNumber="$BUILD_NUMBER"
 
-          ipa=$(find -L bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
+          ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
           test -s "$ipa"
           unzip -tq "$ipa"
           echo 'Base IPA archive verified. No release or artifact uploaded.'
