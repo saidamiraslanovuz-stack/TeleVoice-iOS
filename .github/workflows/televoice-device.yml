@@ -1,4 +1,4 @@
-name: TeleVoice device check
+name: TeleVoice private IPA
 
 on:
   push:
@@ -34,12 +34,29 @@ jobs:
           done
           xcodebuild -version
           test "$(xcodebuild -version | head -1)" = "Xcode $XCODE_VERSION"
+      - name: Check archive password
+        env:
+          PASS: ${{ secrets.TELEVOICE_ZIP_PASSWORD }}
+        run: test "${#PASS}" -ge 16
       - name: Fetch submodules
         run: git submodule update --init --recursive --jobs 4
 
+      - name: Configure local client
+        env:
+          TV_ID: ${{ secrets.TELEGRAM_API_ID }}
+          TV_HASH: ${{ secrets.TELEGRAM_API_HASH }}
+        run: |
+          python3 - <<'PY'
+          import json,os,pathlib,re
+          p=pathlib.Path('build-system/appstore-configuration.json')
+          c=json.loads(p.read_text())
+          assert os.environ['TV_ID'].isdigit() and re.fullmatch('[a-fA-F0-9]{32}',os.environ['TV_HASH'])
+          c.update(api_id=os.environ['TV_ID'],api_hash=os.environ['TV_HASH'],bundle_id='uz.televoice.client',is_appstore_build='false',enable_siri=False,enable_icloud=False,app_specific_url_scheme='televoice')
+          p.write_text(json.dumps(c))
+          PY
       - name: Build the App
         run: |
-          set -x
+          set -euo pipefail
 
           # source code paths are included in the final binary, so we need to make them stable across builds
           SOURCE_DIR="$GITHUB_WORKSPACE"
@@ -58,7 +75,7 @@ jobs:
           echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
           echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
 
-          # Test only. Do not sign, install or distribute this build.
+          # Package for subsequent on-device signing.
           rules=build-system/bazel-rules/rules_apple/apple/internal/rule_support.bzl
           sed -i '' -e 's/requires_signing_for_device = True,/requires_signing_for_device = False,/' -e 's/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.none,/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.skip_signing,/' "$rules"
           printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --//Telegram:disableExtensions\nbuild --features=disable_legacy_signing\nbuild --jobs=3\n' >> .bazelrc
@@ -68,13 +85,34 @@ jobs:
             --configurationPath="build-system/appstore-configuration.json" \
             --codesigningInformationPath=build-system/fake-codesigning \
             --configuration=release_arm64 \
-            --buildNumber="$BUILD_NUMBER"
+            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || { echo "Device compilation failed"; exit 1; }
 
           ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
           test -s "$ipa"
           unzip -tq "$ipa"
           unzip -q "$ipa" -d "$RUNNER_TEMP/check"
-          app=$(find "$RUNNER_TEMP/check/Payload" -name '*.app' -maxdepth 1 -print -quit)
+          app=$(find "$RUNNER_TEMP/check/Payload" -maxdepth 1 -name '*.app' -print -quit)
           exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
           xcrun vtool -show-build "$app/$exe" | grep -E 'platform +IOS[[:space:]]*$'
           lipo "$app/$exe" -verify_arch arm64
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName TeleVoice' "$app/Info.plist" || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string TeleVoice' "$app/Info.plist"
+          cd "$RUNNER_TEMP/check"
+          zip -qry "$RUNNER_TEMP/TeleVoice.ipa" Payload
+          unzip -tq "$RUNNER_TEMP/TeleVoice.ipa"
+      - name: Encrypt personal build
+        env:
+          PASS: ${{ secrets.TELEVOICE_ZIP_PASSWORD }}
+        run: |
+          set -eu
+          test "${#PASS}" -ge 16
+          cd "$RUNNER_TEMP"
+          tool=$(command -v 7zz || command -v 7z || true)
+          if [ -z "$tool" ]; then brew install sevenzip; tool=7zz; fi
+          "$tool" a -tzip -mem=AES256 -mx=0 -p"$PASS" TeleVoice-protected.zip TeleVoice.ipa
+          "$tool" t -p"$PASS" TeleVoice-protected.zip
+      - uses: actions/upload-artifact@v4
+        with:
+          name: TeleVoice-encrypted
+          path: ${{ runner.temp }}/TeleVoice-protected.zip
+          if-no-files-found: error
+          retention-days: 2
