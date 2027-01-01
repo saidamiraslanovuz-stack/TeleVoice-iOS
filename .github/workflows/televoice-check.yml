@@ -1,0 +1,69 @@
+name: TeleVoice call checks
+on:
+  push:
+    branches: [televoice-call-effects]
+    paths:
+      - '.github/workflows/televoice-check.yml'
+      - 'submodules/TgVoipWebrtc/Sources/OngoingCallThreadLocalContext.mm'
+      - 'submodules/TelegramCallsUI/Sources/CallController.swift'
+permissions:
+  contents: read
+jobs:
+  verify:
+    runs-on: xcode-27
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          sparse-checkout-cone-mode: false
+          sparse-checkout: |
+            submodules/TgVoipWebrtc/Sources/OngoingCallThreadLocalContext.mm
+            submodules/TelegramCallsUI/Sources/CallController.swift
+      - name: Extract real DSP and menu for isolated tests
+        run: |
+          set -eu
+          xcrun swiftc -frontend -parse submodules/TelegramCallsUI/Sources/CallController.swift
+          python3 - <<'PY'
+          from pathlib import Path
+          s = Path('submodules/TelegramCallsUI/Sources/CallController.swift').read_text()
+          c = Path('submodules/TgVoipWebrtc/Sources/OngoingCallThreadLocalContext.mm').read_text()
+          assert c.count('transport == personal ? processed : audioSamples') == 2
+          assert c.count('makeChildAudioDeviceModule(true, true)') == 1
+          assert c.count('TeleVoice.PrivateCall.Mode') == 1 and 'TeleVoice.PrivateCall.Mode' in s
+          assert 'tvSelect(0)' in s and 'case .terminating, .terminated:' in s
+          menu = s[s.index('    private let tvNames'):s.index('    private var controllerNode:')]
+          Path('Menu.swift').write_text('import UIKit\nfinal class TestController: UIViewController {\nvar displayNode: UIViewController { self }\n' + menu + '}\n')
+          dsp = c[c.index('namespace televoice {'):c.index('} // namespace televoice')+1]
+          Path('test.cpp').write_text('#include <cmath>\n#include <cassert>\n#include <cstdint>\n#include <cstddef>\n#include <initializer_list>\n'+dsp+'\n')
+          PY
+      - name: Test rates, transitions, bypass and frame bounds
+        run: |
+          set -eu
+          cat >> test.cpp <<'CPP'
+          int main() {
+              televoice::Input voice;
+              int16_t input[480];
+              for (int hz : {8000,16000,32000,44100,48000}) {
+                  int n = hz/100;
+                  for (int mode=0; mode<6; ++mode) {
+                      int count=0, last=0;
+                      for (int b=0; b<110; ++b) {
+                          for (int i=0; i<n; ++i) input[i]=int16_t(20000*sin(6.283185307179586*250*(b*n+i)/hz));
+                          auto out=static_cast<const int16_t*>(voice.process(input,n,2,1,hz,mode));
+                          assert((out==input)==(mode==0));
+                          for(int i=0;i<n;++i){ if(b>=10 && last<=0 && out[i]>0) ++count; last=out[i]; }
+                      }
+                      double targets[]={250,337.5,195,330,412.5,162.5};
+                      assert(fabs(count-targets[mode]) < (mode==3 ? 40 : 3));
+                  }
+              }
+              assert(voice.process(input,480,2,1,48000,0)==input);
+              assert(voice.process(input,480,4,2,48000,2)==input);
+              assert(voice.process(input,1921,2,1,48000,2)==input);
+          }
+          CPP
+          clang++ -std=c++17 -Wall -Wextra -fsanitize=address,undefined test.cpp -o test
+          ./test
+      - name: Type-check menu against iOS UIKit with a stub host
+        run: xcrun --sdk iphoneos swiftc -typecheck -target arm64-apple-ios15.0 -sdk "$(xcrun --sdk iphoneos --show-sdk-path)" Menu.swift
