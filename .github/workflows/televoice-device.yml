@@ -27,7 +27,7 @@ jobs:
           import json, pathlib
           p = pathlib.Path('versions.json')
           v = json.loads(p.read_text())
-          v.update(xcode='26.6', deploy_xcode='26.6')
+          v.update(macos='26', xcode='26.6', deploy_xcode='26.6')
           import platform, re, subprocess
           if platform.machine() == 'x86_64':
               version, pinned = v['bazel'].split(':')
@@ -67,7 +67,7 @@ jobs:
           PASS: ${{ secrets.TELEVOICE_ZIP_PASSWORD }}
         run: test "${#PASS}" -ge 16
       - name: Fetch submodules
-        run: git submodule update --init --recursive --jobs 4
+        run: git submodule update --init --recursive --jobs 8 --depth 1 || git submodule update --init --recursive --jobs 4
 
       - name: Configure local client
         env:
@@ -118,6 +118,7 @@ jobs:
           PY
           printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --//Telegram:disableExtensions\nbuild --features=disable_legacy_signing\nbuild --jobs=3\n' >> .bazelrc
           python3 -u build-system/Make/Make.py \
+            --bazel="$PWD/build-input/bazel-9.2.0-darwin-x86_64" \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
             build \
             --configurationPath="build-system/appstore-configuration.json" \
@@ -128,14 +129,14 @@ jobs:
           import json,re,sys
           cfg=json.load(open('build-system/appstore-configuration.json'))
           count=0
-          for line in open(sys.argv[1],errors='replace'):
-              if not re.search(r'error:|exception:|failed to|does not match|no space left|error in fail|bad cpu|not found|fatal:|provisioning_profile',line,re.I): continue
+          from collections import deque
+          for line in deque(open(sys.argv[1],errors='replace'),maxlen=25):
               for k in ('api_id','api_hash'):
                   line=line.replace(str(cfg[k]),'[hidden]')
-              if re.search('token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
+              if len(line)>650 or re.search('command|config.*json|secret|key|https?://|token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
               print('Build diagnostic:',re.sub(r'[A-Za-z0-9_+=/-]{32,}','[...]',line.strip())[:300])
               count+=1
-              if count>=15: break
+              if count>=25: break
           print('Filtered build errors:',count)
           PY
             exit 1
