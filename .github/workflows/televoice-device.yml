@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26-intel
+    runs-on: macos-26
     timeout-minutes: 300
 
     steps:
@@ -28,26 +28,8 @@ jobs:
           p = pathlib.Path('versions.json')
           v = json.loads(p.read_text())
           v.update(macos='26', xcode='26.6', deploy_xcode='26.6')
-          import platform, re, subprocess
-          if platform.machine() == 'x86_64':
-              version, pinned = v['bazel'].split(':')
-              assert version == '9.2.0'
-              name = f'bazel-{version}-darwin-x86_64'
-              url = f'https://releases.bazel.build/{version}/release/{name}'
-              def fetch(suffix, dest):
-                  subprocess.run(['curl','-fsSL','--retry','3',url+suffix,'-o',str(dest)],check=True)
-              target = pathlib.Path('build-input') / name
-              target.parent.mkdir(exist_ok=True)
-              checksum = target.with_suffix('.sha256.txt')
-              fetch('.sha256',checksum)
-              digest = checksum.read_text().split()[0]
-              assert re.fullmatch('[0-9a-f]{64}',digest)
-              print('Intel Bazel matches original pin:', pinned == digest)
-              fetch('',target)
-              import hashlib
-              assert hashlib.sha256(target.read_bytes()).hexdigest() == digest
-              target.chmod(0o755)
-              v['bazel'] = version + ':' + digest
+          import platform
+          assert platform.machine() == 'arm64', 'Apple Silicon required'
           p.write_text(json.dumps(v))
           PY
           XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
@@ -118,7 +100,6 @@ jobs:
           PY
           printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --//Telegram:disableExtensions\nbuild --features=disable_legacy_signing\nbuild --jobs=3\n' >> .bazelrc
           python3 -u build-system/Make/Make.py \
-            --bazel="$PWD/build-input/bazel-9.2.0-darwin-x86_64" \
             --bazelUserRoot="$BAZEL_USER_ROOT" \
             build \
             --configurationPath="build-system/appstore-configuration.json" \
