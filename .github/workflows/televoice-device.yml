@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 300
 
     steps:
@@ -22,6 +22,14 @@ jobs:
 
       - name: Set active Xcode path
         run: |
+          # Compatibility build on the standard macOS 26 runner only.
+          python3 - <<'PY'
+          import json, pathlib
+          p = pathlib.Path('versions.json')
+          v = json.loads(p.read_text())
+          v.update(xcode='26.6', deploy_xcode='26.6')
+          p.write_text(json.dumps(v))
+          PY
           XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
           set -eu
           ls -d /Applications/Xcode*.app
