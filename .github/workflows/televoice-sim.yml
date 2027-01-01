@@ -1,0 +1,74 @@
+name: TeleVoice simulator
+
+on:
+  push:
+    branches: [televoice-call-effects]
+    paths: ['.github/workflows/televoice-sim.yml']
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: xcode-27
+    timeout-minutes: 300
+
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+          fetch-depth: '0'
+
+      - name: Set active Xcode path
+        run: |
+          XCODE_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["xcode"]);')
+          set -eu
+          ls -d /Applications/Xcode*.app
+          for app in /Applications/Xcode*.app; do
+            dev="$app/Contents/Developer"
+            if [[ "$(DEVELOPER_DIR="$dev" xcodebuild -version | head -1)" == "Xcode $XCODE_VERSION" ]]; then
+              sudo xcode-select -s "$dev"
+              break
+            fi
+          done
+          xcodebuild -version
+          test "$(xcodebuild -version | head -1)" = "Xcode $XCODE_VERSION"
+      - name: Fetch submodules
+        run: git submodule update --init --recursive --jobs 4
+
+      - name: Build the App
+        run: |
+          set -x
+
+          # source code paths are included in the final binary, so we need to make them stable across builds
+          SOURCE_DIR="$GITHUB_WORKSPACE"
+
+          # use canonical bazel root
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+
+          cd $SOURCE_DIR
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+
+          export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
+          export COMMIT_COUNT=$(git rev-list --count HEAD)
+          export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
+          export BUILD_NUMBER="$COMMIT_COUNT"
+          echo "BUILD_NUMBER=$(echo $BUILD_NUMBER)" >> $GITHUB_ENV
+          echo "APP_VERSION=$(echo $APP_VERSION)" >> $GITHUB_ENV
+
+          # Test only. Do not sign, install or distribute this build.
+          printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --jobs=3\n' >> .bazelrc
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="build-system/appstore-configuration.json" \
+            --codesigningInformationPath=build-system/fake-codesigning \
+            --configuration=debug_sim_arm64 \
+            --buildNumber="$BUILD_NUMBER"
+
+          ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
+          test -s "$ipa"
+          unzip -tq "$ipa"
+          echo 'Simulator binary verified. Not a device IPA.'
