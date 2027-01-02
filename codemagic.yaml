@@ -67,6 +67,14 @@ workflows:
           PY
           unset TV_ID TV_HASH
           git submodule update --init --recursive --jobs 8 --depth 1 || git submodule update --init --recursive --jobs 4
+          # Limit nested CMake/Make parallelism on the 8 GB M2 worker.
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('third-party/td/build-td-bazel.sh')
+          src = p.read_text()
+          assert src.count('-j$(sysctl -n hw.ncpu)') == 2
+          p.write_text(src.replace('-j$(sysctl -n hw.ncpu)', '-j2'))
+          PY
           BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
 
           cd "$ROOT"
@@ -103,14 +111,17 @@ workflows:
           import json,re,sys
           cfg=json.load(open('build-system/appstore-configuration.json'))
           count=0
-          from collections import deque
-          for line in deque(open(sys.argv[1],errors='replace'),maxlen=25):
+          seen=set()
+          for line in open(sys.argv[1],errors='replace'):
+              if not re.search(r'\berror:|fatal error|cmake error|killed:|out of memory|no space left|undefined symbols|make(?:\[\d+\])?: \*\*\*|not found|permission denied|failed to',line,re.I): continue
+              if line in seen: continue
+              seen.add(line)
               for k in ('api_id','api_hash'):
                   line=line.replace(str(cfg[k]),'[hidden]')
               if len(line)>650 or re.search('command|config.*json|secret|key|https?://|token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
               print('Build diagnostic:',re.sub(r'[A-Za-z0-9_+=/-]{32,}','[...]',line.strip())[:300])
               count+=1
-              if count>=25: break
+              if count>=40: break
           print('Filtered build errors:',count)
           PY
             exit 1
