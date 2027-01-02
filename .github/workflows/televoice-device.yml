@@ -11,7 +11,7 @@ permissions:
 
 jobs:
   build:
-    runs-on: macos-26
+    runs-on: macos-15
     timeout-minutes: 300
 
     steps:
@@ -24,12 +24,12 @@ jobs:
         run: |
           sw_vers -productVersion
           uname -m
-          # Compatibility build on the standard macOS 26 runner only.
+          # Use the separate standard Apple Silicon pool with its supported Xcode.
           python3 - <<'PY'
           import json, pathlib
           p = pathlib.Path('versions.json')
           v = json.loads(p.read_text())
-          v.update(macos='26', xcode='26.6', deploy_xcode='26.6')
+          v.update(macos='15', xcode='26.3', deploy_xcode='26.3')
           import platform
           assert platform.machine() == 'arm64', 'Apple Silicon required'
           p.write_text(json.dumps(v))
