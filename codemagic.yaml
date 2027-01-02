@@ -22,8 +22,23 @@ workflows:
             xcrun --sdk iphoneos metal -c "$probe/test.metal" -o "$probe/test.air"
           }
           if ! compile_probe; then
-            xcodebuild -downloadComponent MetalToolchain
-            compile_probe
+            xcodebuild -downloadComponent MetalToolchain 2>&1 | tee "$probe/download.log"
+            xcrun --kill-cache
+            for delay in 2 4 8; do
+              sleep "$delay"
+              if compile_probe; then break; fi
+            done
+            if ! test -s "$probe/test.air"; then
+              image=$(sed -n 's/^.*Downloaded asset to: //p' "$probe/download.log" | tail -1)
+              case "$image" in
+                /System/Library/AssetsV2/com_apple_MobileAsset_MetalToolchain/*.asset/AssetData/Restore/*.dmg) ;;
+                *) echo 'No matching Apple Metal disk image'; exit 1 ;;
+              esac
+              test -f "$image"
+              hdiutil attach -readonly -nobrowse "$image"
+              xcrun --kill-cache
+              compile_probe
+            fi
           fi
           test -s "$probe/test.air"
           ROOT="$PWD"
