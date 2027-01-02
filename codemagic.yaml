@@ -1,0 +1,114 @@
+workflows:
+  televoice-device:
+    name: TeleVoice encrypted iPhone ARM64
+    instance_type: mac_mini_m2
+    max_build_duration: 60
+    environment:
+      groups:
+        - televoice
+      xcode: latest
+    scripts:
+      - name: Build and verify device IPA and encrypt with AES256
+        script: |
+          #!/bin/bash
+          set -euo pipefail
+          set +x
+          umask 077
+          test "$(uname -m)" = arm64
+          test "${#TELEVOICE_ZIP_PASSWORD}" -ge 16 || { echo 'Archive password needs 16 characters'; exit 1; }
+          ROOT="$PWD"
+          RUNNER_TEMP=$(mktemp -d)
+          trap 'rm -rf "$RUNNER_TEMP"' EXIT
+          export TV_ID="$TELEGRAM_API_ID" TV_HASH="$TELEGRAM_API_HASH"
+          PASS="$TELEVOICE_ZIP_PASSWORD"
+          unset TELEVOICE_ZIP_PASSWORD TELEGRAM_API_ID TELEGRAM_API_HASH
+          export TV_XCODE=$(xcodebuild -version | awk 'NR==1{print $2}')
+          export TV_OS=$(sw_vers -productVersion | cut -d. -f1)
+          echo "Xcode $TV_XCODE macOS $TV_OS"
+          python3 - <<'PY'
+          import pathlib,json,os
+          p=pathlib.Path('versions.json')
+          v=json.loads(p.read_text())
+          v.update(macos=os.environ['TV_OS'],xcode=os.environ['TV_XCODE'],deploy_xcode=os.environ['TV_XCODE'])
+          p.write_text(json.dumps(v))
+          PY
+          python3 - <<'PY'
+          import json,os,pathlib,re
+          p=pathlib.Path('build-system/appstore-configuration.json')
+          c=json.loads(p.read_text())
+          assert os.environ['TV_ID'].isdigit() and re.fullmatch('[a-fA-F0-9]{32}',os.environ['TV_HASH'])
+          c.update(api_id=os.environ['TV_ID'],api_hash=os.environ['TV_HASH'],bundle_id='uz.televoice.client',is_appstore_build='false',enable_siri=False,enable_icloud=False,app_specific_url_scheme='televoice')
+          p.write_text(json.dumps(c))
+          PY
+          unset TV_ID TV_HASH
+          git submodule update --init --recursive --jobs 8 --depth 1 || git submodule update --init --recursive --jobs 4
+          BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
+
+          cd "$ROOT"
+
+          BUILD_NUMBER_OFFSET="$(cat build_number_offset)"
+
+          export APP_VERSION=$(cat versions.json | python3 -c 'import json,sys;obj=json.load(sys.stdin);print(obj["app"]);')
+          export COMMIT_COUNT=$(git rev-list --count HEAD)
+          export COMMIT_COUNT="$(($COMMIT_COUNT+$BUILD_NUMBER_OFFSET))"
+          export BUILD_NUMBER="$COMMIT_COUNT"
+
+          # Package for subsequent on-device signing.
+          rules=build-system/bazel-rules/rules_apple/apple/internal/rule_support.bzl
+          sed -i '' -e 's/requires_signing_for_device = True,/requires_signing_for_device = False,/' -e 's/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.none,/codesigning_exceptions = _CODESIGNING_EXCEPTIONS.skip_signing,/' "$rules"
+          # This checkout only: leave embedded.mobileprovision for the final signer.
+          python3 - <<'PY'
+          from pathlib import Path
+          p=Path('build-system/bazel-rules/rules_apple/apple/internal/partials/provisioning_profile.bzl')
+          src=p.read_text()
+          start=src.index('    if not profile_artifact:')
+          end=src.index('    # Create intermediate file',start)
+          assert 'Building for device, but no provisioning_profile' in src[start:end]
+          p.write_text(src[:start]+'    if not profile_artifact:\n        return struct(bundle_files = [])\n\n'+src[end:])
+          PY
+          printf '\nbuild --//Telegram:disableProvisioningProfiles\nbuild --//Telegram:disableExtensions\nbuild --features=disable_legacy_signing\nbuild --jobs=3\n' >> .bazelrc
+          python3 -u build-system/Make/Make.py \
+            --bazelUserRoot="$BAZEL_USER_ROOT" \
+            build \
+            --configurationPath="build-system/appstore-configuration.json" \
+            --xcodeManagedCodesigning \
+            --configuration=release_arm64 \
+            --buildNumber="$BUILD_NUMBER" >"$RUNNER_TEMP/device.log" 2>&1 || {
+            python3 - "$RUNNER_TEMP/device.log" <<'PY'
+          import json,re,sys
+          cfg=json.load(open('build-system/appstore-configuration.json'))
+          count=0
+          from collections import deque
+          for line in deque(open(sys.argv[1],errors='replace'),maxlen=25):
+              for k in ('api_id','api_hash'):
+                  line=line.replace(str(cfg[k]),'[hidden]')
+              if len(line)>650 or re.search('command|config.*json|secret|key|https?://|token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
+              print('Build diagnostic:',re.sub(r'[A-Za-z0-9_+=/-]{32,}','[...]',line.strip())[:300])
+              count+=1
+              if count>=25: break
+          print('Filtered build errors:',count)
+          PY
+            exit 1
+          }
+
+          ipa=$(find -H bazel-out -path '*/bin/Telegram/Telegram.ipa' -print -quit)
+          test -s "$ipa"
+          unzip -tq "$ipa"
+          unzip -q "$ipa" -d "$RUNNER_TEMP/check"
+          app=$(find "$RUNNER_TEMP/check/Payload" -name '*.app' -print -quit)
+          exe=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Info.plist")
+          xcrun vtool -show-build "$app/$exe" | grep -E 'platform +IOS[[:space:]]*$'
+          lipo "$app/$exe" -verify_arch arm64
+          /usr/libexec/PlistBuddy -c 'Set :CFBundleDisplayName TeleVoice' "$app/Info.plist" || /usr/libexec/PlistBuddy -c 'Add :CFBundleDisplayName string TeleVoice' "$app/Info.plist"
+          cd "$RUNNER_TEMP/check"
+          zip -qry "$RUNNER_TEMP/TeleVoice.ipa" Payload
+          unzip -tq "$RUNNER_TEMP/TeleVoice.ipa"
+          cd "$RUNNER_TEMP"
+          tool=$(command -v 7zz || command -v 7z || true)
+          if [ -z "$tool" ]; then brew install sevenzip; tool=7zz; fi
+          "$tool" a -tzip -mem=AES256 -mx=0 -p"$PASS" TeleVoice-protected.zip TeleVoice.ipa
+          "$tool" t -p"$PASS" TeleVoice-protected.zip
+          mkdir -p "$ROOT/private-output"
+          mv TeleVoice-protected.zip "$ROOT/private-output/TeleVoice-encrypted.zip"
+    artifacts:
+      - private-output/TeleVoice-encrypted.zip
