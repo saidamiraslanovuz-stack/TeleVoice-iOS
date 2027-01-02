@@ -16,6 +16,16 @@ workflows:
           umask 077
           test "$(uname -m)" = arm64
           test "${#TELEVOICE_ZIP_PASSWORD}" -ge 16 || { echo 'Archive password needs 16 characters'; exit 1; }
+          probe=$(mktemp -d)
+          printf 'kernel void checkMetal() {}\n' > "$probe/test.metal"
+          compile_probe() {
+            xcrun --sdk iphoneos metal -c "$probe/test.metal" -o "$probe/test.air"
+          }
+          if ! compile_probe; then
+            xcodebuild -downloadComponent MetalToolchain
+            compile_probe
+          fi
+          test -s "$probe/test.air"
           ROOT="$PWD"
           RUNNER_TEMP=$(mktemp -d)
           trap 'rm -rf "$RUNNER_TEMP"' EXIT
