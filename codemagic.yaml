@@ -73,6 +73,23 @@ workflows:
           p = Path('third-party/td/build-td-bazel.sh')
           src = p.read_text()
           assert src.count('-j$(sysctl -n hw.ncpu)') == 2
+          import shutil, shlex
+          cmake = shlex.quote(str(Path(shutil.which('cmake') or '/missing/cmake').resolve(strict=True)))
+          native = 'cmake -DTD_GENERATE_SOURCE_FILES=ON ../td'
+          assert src.count(native) == 1
+          host = '''(
+          export PATH="/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin:/usr/local/bin:$PATH"
+          unset CFLAGS CXXFLAGS LDFLAGS CMAKE_C_COMPILER_LAUNCHER CMAKE_CXX_COMPILER_LAUNCHER
+          export SDKROOT="$(/usr/bin/xcrun --sdk macosx --show-sdk-path)"
+          export CC="$(/usr/bin/xcrun --sdk macosx -f clang)"
+          export CXX="$(/usr/bin/xcrun --sdk macosx -f clang++)"
+          test -x "$CC" && test -x "$CXX" || exit 1
+          @CMAKE@ -G "Unix Makefiles" -DCMAKE_MAKE_PROGRAM=/usr/bin/make -DCMAKE_OSX_SYSROOT="$SDKROOT" -DCMAKE_C_COMPILER="$CC" -DCMAKE_CXX_COMPILER="$CXX" -DCMAKE_CXX_COMPILER_LAUNCHER:STRING= -DCMAKE_C_COMPILER_LAUNCHER:STRING= -DTD_GENERATE_SOURCE_FILES=ON ../td
+          @CMAKE@ --build . --parallel 2
+          )'''.replace('@CMAKE@', cmake)
+          pair = native + '\ncmake --build . -- -j$(sysctl -n hw.ncpu)'
+          assert src.count(pair) == 1
+          src = src.replace(pair, host).replace('cmake -G"Unix Makefiles"', cmake + ' -G"Unix Makefiles"')
           p.write_text(src.replace('-j$(sysctl -n hw.ncpu)', '-j2'))
           PY
           BAZEL_USER_ROOT="/private/var/tmp/_bazel_containerhost"
@@ -113,7 +130,10 @@ workflows:
           count=0
           seen=set()
           for line in open(sys.argv[1],errors='replace'):
-              if not re.search(r'\berror:|fatal error|cmake error|killed:|out of memory|no space left|undefined symbols|make(?:\[\d+\])?: \*\*\*|not found|permission denied|failed to',line,re.I): continue
+              if not re.search(r'\berror:|fatal error|cmake error|killed:|out of memory|no space left|undefined symbols|make(?:\[\d+\])?: \*\*\*|not found|no such file or directory|cannot execute|bad interpreter|permission denied|failed to',line,re.I): continue
+              if 'command not found' in line.lower():
+                  tool = next((x for x in ('clang++','clang','cmake','make','ccache','xcrun','python3','gperf') if x + ': command not found' in line), 'unknown')
+                  print('Missing build tool:',tool)
               if line in seen: continue
               seen.add(line)
               for k in ('api_id','api_hash'):
