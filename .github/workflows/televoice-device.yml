@@ -22,6 +22,8 @@ jobs:
 
       - name: Set active Xcode path
         run: |
+          sw_vers -productVersion
+          uname -m
           # Compatibility build on the standard macOS 26 runner only.
           python3 - <<'PY'
           import json, pathlib
@@ -44,6 +46,19 @@ jobs:
           done
           xcodebuild -version
           test "$(xcodebuild -version | head -1)" = "Xcode $XCODE_VERSION"
+      - name: Verify Metal compiler for iPhone
+        run: |
+          set -euo pipefail
+          probe=$(mktemp -d)
+          printf 'kernel void checkMetal() {}\n' > "$probe/test.metal"
+          compile_probe() {
+            xcrun --sdk iphoneos metal -c "$probe/test.metal" -o "$probe/test.air"
+          }
+          if ! compile_probe; then
+            xcodebuild -downloadComponent MetalToolchain
+            compile_probe
+          fi
+          test -s "$probe/test.air"
       - name: Check archive password
         env:
           PASS: ${{ secrets.TELEVOICE_ZIP_PASSWORD }}
