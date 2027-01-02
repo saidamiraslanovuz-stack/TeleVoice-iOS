@@ -126,7 +126,15 @@ jobs:
           cfg=json.load(open('build-system/appstore-configuration.json'))
           count=0
           from collections import deque
-          for line in deque(open(sys.argv[1],errors='replace'),maxlen=25):
+          # Bazel's failed action and Python traceback can obscure the original error.
+          errors=deque(maxlen=25)
+          failure=re.compile(r'(^ERROR:|\berror:|fatal error|failed:|not found|no such file|permission denied|dyld\[|symbol not found|library not loaded|segmentation fault|illegal instruction|abort trap|killed:|no space left|undefined symbols for architecture|make(?:\[\d+\])?: \*\*\*|swift runtime failure|assertion failed)',re.I)
+          with open(sys.argv[1],errors='replace') as log:
+              for line in log:
+                  if not failure.search(line) or 'Build did NOT complete successfully' in line: continue
+                  if len(line)>650 or re.search(r'command|config.*json|secret|key|https?://|token|password|api[_-]?(id|hash)|authorization|environment:|bearer|cookie|credential|\x1b',line,re.I): continue
+                  errors.append(line)
+          for line in errors:
               for k in ('api_id','api_hash'):
                   line=line.replace(str(cfg[k]),'[hidden]')
               if len(line)>650 or re.search('command|config.*json|secret|key|https?://|token|secret|password|api[_-]?(id|hash)|authorization|environment:|command line',line,re.I): continue
